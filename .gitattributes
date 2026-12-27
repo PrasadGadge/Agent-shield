@@ -1,0 +1,14 @@
+# Line-ending policy: LF inside the repository for text sources.
+# Index blobs are already LF; this pins the behaviour for future checkouts
+# regardless of the client's core.autocrlf setting.
+* text=auto
+*.py   text eol=lf
+*.pyi  text eol=lf
+*.sql  text eol=lf
+*.yaml text eol=lf
+*.yml  text eol=lf
+*.txt  text eol=lf
+*.ini  text eol=lf
+*.cfg  text eol=lf
+*.toml text eol=lf
+*.md   text=auto
