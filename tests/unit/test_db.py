@@ -5,11 +5,14 @@ from __future__ import annotations
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
 from backend.app import db
-from backend.app.db import RunActiveError
+from backend.app.db import (DatabaseInvariantError, ExecutionStateError,
+                            ResetNotAuthorizedError, RunActiveError,
+                            SchemaValidationError)
 from backend.app.provenance import sources
 from specs import contracts as c
 
@@ -17,6 +20,11 @@ NOW = datetime(2026, 12, 29, 10, 0, tzinfo=timezone.utc)
 LATER = NOW + timedelta(minutes=5)
 POLICY_SHA = c.sha256_text("policy-under-test")
 ARGS = '{"file_id":"q3_report"}'
+ROOT = Path(__file__).resolve().parents[2]
+SCHEMA_TEXT = (ROOT / "specs" / "schema.sql").read_text(encoding="utf-8")
+OUTBOX_ARGS = dict(destination="manager@company.test",
+                   subject_key="vendor_summary", body="b",
+                   value_ids_json="[]", source_ids_json="[]")
 
 
 @pytest.fixture
@@ -25,6 +33,12 @@ def conn(tmp_path):
     db.apply_schema(connection)
     yield connection
     connection.close()
+
+
+@pytest.fixture
+def lab_mode(monkeypatch):
+    """Explicitly enable lab mode for tests that exercise reset_run_data."""
+    monkeypatch.setenv("AGENTSHIELD_LAB_MODE", "1")
 
 
 def make_run(conn, task_id="t1", scenario_id="S-T01", mode="shield",
@@ -368,6 +382,13 @@ def _started_decision(conn):
     return decision
 
 
+def _completed_outbox(conn):
+    """A fully completed send: EXECUTION_STARTED -> outbox + EXECUTED atomically."""
+    _started_decision(conn)
+    return db.record_outbox_execution(conn, decision_id="d1", now=NOW,
+                                      **OUTBOX_ARGS)
+
+
 def test_execution_events_update_blocked(conn):
     _started_decision(conn)
     with pytest.raises(sqlite3.IntegrityError):
@@ -395,22 +416,69 @@ def test_outbox_requires_consumed_permit(conn):
         _insert_outbox(conn)
 
 
-def test_outbox_insert_after_permit_succeeds(conn):
+def test_record_outbox_execution_atomic_success(conn):
+    """T3: outbox row and EXECUTED transition commit together."""
     _started_decision(conn)
-    _insert_outbox(conn)
-    assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 1
+    outbox_id = db.record_outbox_execution(conn, decision_id="d1", now=NOW,
+                                           **OUTBOX_ARGS)
+    assert isinstance(outbox_id, int) and outbox_id > 0
+    assert state_of(conn, "d1") == "EXECUTED"
+    assert event_states(conn, "d1") == ["EXECUTION_STARTED", "EXECUTED"]
+    row = conn.execute("SELECT * FROM outbox WHERE outbox_id=?",
+                       (outbox_id,)).fetchone()
+    assert row["decision_id"] == "d1"
+    assert row["destination"] == "manager@company.test"
+    assert [r["decision_id"] for r in db.dispatchable_outbox(conn)] == ["d1"]
+
+
+def test_record_outbox_execution_rejects_pending(conn):
+    """No permit consumed: the decision is still ALLOWED_PENDING."""
+    setup_allowed(conn)
+    with pytest.raises(ExecutionStateError):
+        db.record_outbox_execution(conn, decision_id="d1", now=NOW,
+                                   **OUTBOX_ARGS)
+    assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
+    assert state_of(conn, "d1") == "ALLOWED_PENDING"
+    assert event_states(conn, "d1") == []
+
+
+def test_record_outbox_execution_rejects_denied_and_missing(conn):
+    make_run(conn)
+    decision = make_decision(outcome=c.Outcome.DENY, args_canonical=None)
+    persist_decision(conn, decision, claim=None, permit_expires_at=None)
+    with pytest.raises(ExecutionStateError):
+        db.record_outbox_execution(conn, decision_id="d1", now=NOW,
+                                   **OUTBOX_ARGS)
+    with pytest.raises(ExecutionStateError):
+        db.record_outbox_execution(conn, decision_id="d_ghost", now=NOW,
+                                   **OUTBOX_ARGS)
+    assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
+
+
+def test_record_outbox_execution_rolls_back_on_failure(conn):
+    """Injected failure after the outbox insert must roll back the insert,
+    the EXECUTED transition and leave the decision EXECUTION_STARTED."""
+    _started_decision(conn)
+    conn.execute(
+        "CREATE TRIGGER fail_exec BEFORE UPDATE ON decisions "
+        "WHEN NEW.state='EXECUTED' "
+        "BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        db.record_outbox_execution(conn, decision_id="d1", now=NOW,
+                                   **OUTBOX_ARGS)
+    assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
+    assert state_of(conn, "d1") == "EXECUTION_STARTED"
+    assert event_states(conn, "d1") == ["EXECUTION_STARTED"]
 
 
 def test_outbox_update_blocked(conn):
-    _started_decision(conn)
-    _insert_outbox(conn)
+    _completed_outbox(conn)
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute("UPDATE outbox SET body='tampered'")
 
 
 def test_outbox_delete_blocked(conn):
-    _started_decision(conn)
-    _insert_outbox(conn)
+    _completed_outbox(conn)
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute("DELETE FROM outbox")
 
@@ -495,8 +563,49 @@ def test_recovery_leaves_no_outbox_side_effect(conn):
         _insert_outbox(conn, decision_id=ids["pending"])
 
 
+def test_recovery_fails_closed_on_outbox_for_started(conn):
+    """CRITICAL regression: an outbox row committed while the decision is
+    EXECUTION_STARTED is an invariant violation. Recovery must refuse,
+    roll back, and leave decision, events and outbox untouched."""
+    _started_decision(conn)
+    _insert_outbox(conn)                      # inconsistent committed state
+    with pytest.raises(DatabaseInvariantError):
+        db.recover_interrupted(conn, now=NOW)
+    assert state_of(conn, "d1") == "EXECUTION_STARTED"
+    assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 1
+    assert event_states(conn, "d1") == ["EXECUTION_STARTED"]
+
+
+def test_recovery_unaffected_when_no_outbox_inconsistency(conn):
+    """Normal recovery still works when non-terminal decisions have no
+    outbox rows (the _seed_lifecycle mix)."""
+    ids = _seed_lifecycle(conn)
+    assert sorted(db.recover_interrupted(conn, now=NOW)) == [
+        ids["pending"], ids["started"]]
+
+
+# ------------------------------------------------------------------ dispatch eligibility
+def test_dispatchable_outbox_only_executed(conn):
+    _completed_outbox(conn)
+    rows = db.dispatchable_outbox(conn)
+    assert [r["decision_id"] for r in rows] == ["d1"]
+    assert rows[0]["destination"] == "manager@company.test"
+
+
+def test_dispatchable_outbox_excludes_non_executed(conn):
+    """An outbox row whose decision is INTERRUPTED (or any non-EXECUTED
+    state) must never be dispatchable, however it was written."""
+    decision, permit = setup_allowed(conn)
+    assert db.consume_permit(conn, permit, now=NOW) is True
+    _insert_outbox(conn)                       # direct SQL at EXECUTION_STARTED
+    with db.transaction(conn):
+        conn.execute("UPDATE decisions SET state='INTERRUPTED' "
+                     "WHERE decision_id='d1'")
+    assert db.dispatchable_outbox(conn) == []
+
+
 # ------------------------------------------------------------------ reset
-def test_reset_removes_run_data_preserves_sources(conn):
+def test_reset_removes_run_data_preserves_sources(conn, lab_mode):
     _seed_lifecycle(conn)
     make_run(conn, task_id="t2")
     d = make_decision(task_id="t2", action_id="b1", decision_id="d_t2")
@@ -504,10 +613,8 @@ def test_reset_removes_run_data_preserves_sources(conn):
                      permit_expires_at=LATER)
     permit = make_permit(d)
     assert db.consume_permit(conn, permit, now=NOW) is True
-    conn.execute(
-        "INSERT INTO outbox(decision_id, destination, subject_key, body,"
-        " value_ids_json, source_ids_json) VALUES('d_t2','manager@company.test',"
-        " 'vendor_summary','b','[]','[]')")
+    db.record_outbox_execution(conn, decision_id="d_t2", now=NOW,
+                               **OUTBOX_ARGS)
     conn.execute(
         "INSERT INTO value_records(value_id, task_id, record_json) "
         "VALUES('val_0000000000000002','t2','{}')")
@@ -527,7 +634,7 @@ def test_reset_removes_run_data_preserves_sources(conn):
     assert counts["runs"] == 2
 
 
-def test_reset_is_deterministic(conn):
+def test_reset_is_deterministic(conn, lab_mode):
     _seed_lifecycle(conn)
     first = db.reset_run_data(conn)
     second = db.reset_run_data(conn)
@@ -535,7 +642,7 @@ def test_reset_is_deterministic(conn):
     assert conn.execute("SELECT count(*) FROM decisions").fetchone()[0] == 0
 
 
-def test_reset_refuses_active_run(conn):
+def test_reset_refuses_active_run(conn, lab_mode):
     _seed_lifecycle(conn)
     with pytest.raises(RunActiveError):
         db.reset_run_data(conn, active_run_ids={"t1"})
@@ -543,13 +650,13 @@ def test_reset_refuses_active_run(conn):
     assert conn.execute("SELECT count(*) FROM decisions").fetchone()[0] == 4
 
 
-def test_reset_allows_inactive_run_ids(conn):
+def test_reset_allows_inactive_run_ids(conn, lab_mode):
     _seed_lifecycle(conn)
     db.reset_run_data(conn, active_run_ids={"t_other"})
     assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
 
 
-def test_reset_failure_rolls_back(conn):
+def test_reset_failure_rolls_back(conn, lab_mode):
     _seed_lifecycle(conn)
     conn.execute(
         "CREATE TRIGGER fail_reset BEFORE DELETE ON runs "
@@ -567,7 +674,7 @@ def test_reset_failure_rolls_back(conn):
     conn.execute("DROP TRIGGER fail_reset")
 
 
-def test_append_only_triggers_survive_reset(conn):
+def test_append_only_triggers_survive_reset(conn, lab_mode):
     """After a successful reset the protections are reinstalled."""
     _seed_lifecycle(conn)
     db.reset_run_data(conn)
@@ -577,8 +684,134 @@ def test_append_only_triggers_survive_reset(conn):
                      permit_expires_at=LATER)
     permit = make_permit(d)
     assert db.consume_permit(conn, permit, now=NOW) is True
-    _insert_outbox(conn, decision_id="d9")
+    db.record_outbox_execution(conn, decision_id="d9", now=NOW, **OUTBOX_ARGS)
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute("DELETE FROM outbox")
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute("DELETE FROM execution_events")
+
+
+# ------------------------------------------------------------------ lab-mode reset authorization
+def test_reset_refused_when_lab_mode_unset(conn, monkeypatch):
+    monkeypatch.delenv("AGENTSHIELD_LAB_MODE", raising=False)
+    _seed_lifecycle(conn)
+    with pytest.raises(ResetNotAuthorizedError):
+        db.reset_run_data(conn)
+    assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+    assert conn.execute("SELECT count(*) FROM decisions").fetchone()[0] == 4
+
+
+def test_reset_refused_when_lab_mode_zero(conn, monkeypatch):
+    monkeypatch.setenv("AGENTSHIELD_LAB_MODE", "0")
+    _seed_lifecycle(conn)
+    with pytest.raises(ResetNotAuthorizedError):
+        db.reset_run_data(conn)
+    assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+
+
+def test_reset_permitted_in_lab_mode(conn, lab_mode):
+    _seed_lifecycle(conn)
+    counts = db.reset_run_data(conn)
+    assert counts["runs"] == 1
+    assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
+
+
+def test_reset_lab_mode_check_is_inside_operation(conn, lab_mode, monkeypatch):
+    """Authorization is evaluated per call: disabling lab mode after enabling
+    it must refuse the very next reset."""
+    _seed_lifecycle(conn)
+    db.reset_run_data(conn)
+    monkeypatch.setenv("AGENTSHIELD_LAB_MODE", "0")
+    with pytest.raises(ResetNotAuthorizedError):
+        db.reset_run_data(conn)
+
+
+# ------------------------------------------------------------------ schema validation
+def _raw_conn(tmp_path, name):
+    return db.connect(tmp_path / name)
+
+
+def _schema_without_table(table: str) -> str:
+    """specs/schema.sql with one CREATE TABLE block and all triggers removed
+    (triggers reference the tables, so they cannot be created without them)."""
+    head = SCHEMA_TEXT.split("CREATE TRIGGER")[0]
+    return re.sub(rf"CREATE TABLE {table} \(.*?\);\n?", "", head,
+                  flags=re.S)
+
+
+def test_fresh_database_initialises_and_stamps_version(conn):
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+    db.validate_schema(conn)                      # repeat validation passes
+
+
+def test_validation_preserves_existing_data(conn):
+    make_run(conn)
+    sources.seed_sources(conn)
+    db.apply_schema(conn)
+    db.validate_schema(conn)
+    assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+    assert conn.execute("SELECT count(*) FROM sources").fetchone()[0] == 4
+
+
+def test_only_runs_table_fails(tmp_path):
+    c = _raw_conn(tmp_path, "only_runs.db")
+    c.executescript("CREATE TABLE runs (task_id TEXT PRIMARY KEY);")
+    with pytest.raises(SchemaValidationError, match="missing tables"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_missing_sources_table_fails(tmp_path):
+    c = _raw_conn(tmp_path, "no_sources.db")
+    c.executescript(_schema_without_table("sources"))
+    with pytest.raises(SchemaValidationError, match="sources"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_missing_decisions_table_fails(tmp_path):
+    c = _raw_conn(tmp_path, "no_decisions.db")
+    c.executescript(_schema_without_table("decisions"))
+    with pytest.raises(SchemaValidationError, match="decisions"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_missing_required_column_fails(tmp_path):
+    c = _raw_conn(tmp_path, "no_column.db")
+    text = SCHEMA_TEXT.replace("latency_ms REAL NOT NULL, ", "")
+    assert "latency_ms" not in text.split("CREATE TABLE decisions")[1].split(");")[0]
+    c.executescript(text)
+    with pytest.raises(SchemaValidationError, match="latency_ms"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_missing_required_trigger_fails(conn):
+    conn.execute("DROP TRIGGER decision_transitions")
+    with pytest.raises(SchemaValidationError, match="decision_transitions"):
+        db.apply_schema(conn)
+
+
+def test_incompatible_schema_version_fails(conn):
+    conn.execute(f"PRAGMA user_version={db.SCHEMA_VERSION + 1}")
+    with pytest.raises(SchemaValidationError, match="schema version"):
+        db.apply_schema(conn)
+
+
+def test_unexpected_table_fails(conn):
+    conn.execute("CREATE TABLE unexpected_extra (x TEXT)")
+    with pytest.raises(SchemaValidationError, match="unexpected tables"):
+        db.apply_schema(conn)
+
+
+def test_partial_database_is_not_modified_by_validation(tmp_path):
+    """A rejected partial database must be left exactly as found."""
+    c = _raw_conn(tmp_path, "untouched.db")
+    c.executescript("CREATE TABLE runs (task_id TEXT PRIMARY KEY);")
+    with pytest.raises(SchemaValidationError):
+        db.apply_schema(c)
+    names = {r["name"] for r in c.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert names == {"runs"}
+    c.close()
