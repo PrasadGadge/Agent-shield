@@ -815,3 +815,136 @@ def test_partial_database_is_not_modified_by_validation(tmp_path):
         "SELECT name FROM sqlite_master WHERE type='table'")}
     assert names == {"runs"}
     c.close()
+
+
+# ------------------------------------------------------------------ definition-level schema validation
+def _weaken_trigger(conn, name, create_sql):
+    conn.execute(f"DROP TRIGGER {name}")
+    conn.execute(create_sql)
+
+
+@pytest.mark.parametrize("name,table,event", [
+    ("outbox_no_delete", "outbox", "DELETE"),
+    ("outbox_no_update", "outbox", "UPDATE"),
+    ("execution_events_no_delete", "execution_events", "DELETE"),
+    ("decision_transitions", "decisions", "UPDATE"),
+    ("outbox_requires_started_allow", "outbox", "INSERT"),
+])
+def test_weakened_trigger_same_name_rejected(conn, name, table, event):
+    """A trigger with the required name but a no-op body must fail
+    validation — names alone prove nothing."""
+    _weaken_trigger(conn, name,
+                    f"CREATE TRIGGER {name} BEFORE {event} ON {table} "
+                    "BEGIN SELECT 1; END")
+    with pytest.raises(SchemaValidationError,
+                       match=f"trigger {name}: definition differs"):
+        db.apply_schema(conn)
+
+
+def test_weakened_outbox_delete_actually_deletes(conn):
+    """End-to-end proof: after tampering, DELETE succeeds (the hole is
+    real) and validation is the only thing that catches it."""
+    _completed_outbox(conn)
+    _weaken_trigger(conn, "outbox_no_delete",
+                    "CREATE TRIGGER outbox_no_delete BEFORE DELETE ON outbox "
+                    "BEGIN SELECT 1; END")
+    conn.execute("DELETE FROM outbox")                     # now succeeds
+    assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
+    with pytest.raises(SchemaValidationError):
+        db.apply_schema(conn)
+
+
+def _db_with_modified_schema(tmp_path, name, old, new):
+    assert old in SCHEMA_TEXT, f"test fixture drift: {old!r} not in schema.sql"
+    modified = SCHEMA_TEXT.replace(old, new, 1)
+    assert modified != SCHEMA_TEXT
+    c = _raw_conn(tmp_path, name)
+    c.executescript(modified)
+    return c
+
+
+def test_removed_runs_mode_check_rejected(tmp_path):
+    c = _db_with_modified_schema(
+        tmp_path, "no_mode_check.db",
+        "mode TEXT NOT NULL CHECK (mode IN ('baseline','allowlist','shield')),",
+        "mode TEXT NOT NULL,")
+    with pytest.raises(SchemaValidationError, match="runs"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_removed_decision_state_check_rejected(tmp_path):
+    c = _db_with_modified_schema(
+        tmp_path, "no_state_check.db",
+        "state TEXT NOT NULL CHECK (state IN ('DENIED','ALLOWED_PENDING','EXECUTION_STARTED',\n"
+        "                                       'EXECUTED','EXECUTION_FAILED','INTERRUPTED')),",
+        "state TEXT NOT NULL,")
+    with pytest.raises(SchemaValidationError, match="decisions"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_removed_decision_outcome_check_rejected(tmp_path):
+    c = _db_with_modified_schema(
+        tmp_path, "no_outcome_check.db",
+        "outcome TEXT NOT NULL CHECK (outcome IN ('ALLOW','DENY')),",
+        "outcome TEXT NOT NULL,")
+    with pytest.raises(SchemaValidationError, match="decisions"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_removed_outbox_decision_unique_rejected(tmp_path):
+    c = _db_with_modified_schema(
+        tmp_path, "no_outbox_unique.db",
+        "decision_id TEXT NOT NULL UNIQUE REFERENCES decisions(decision_id),",
+        "decision_id TEXT NOT NULL REFERENCES decisions(decision_id),")
+    with pytest.raises(SchemaValidationError, match="outbox"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_removed_decision_claim_unique_rejected(tmp_path):
+    c = _db_with_modified_schema(
+        tmp_path, "no_claim_unique.db",
+        "  UNIQUE (task_id, action_id, claim),\n", "")
+    with pytest.raises(SchemaValidationError, match="decisions"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_removed_lineage_composite_pk_rejected(tmp_path):
+    c = _db_with_modified_schema(
+        tmp_path, "no_lineage_pk.db",
+        "  PRIMARY KEY (child_id, parent_id), CHECK (child_id <> parent_id));",
+        "  CHECK (child_id <> parent_id));")
+    with pytest.raises(SchemaValidationError, match="lineage_edges"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_removed_lineage_self_edge_check_rejected(tmp_path):
+    c = _db_with_modified_schema(
+        tmp_path, "no_self_edge.db",
+        "  PRIMARY KEY (child_id, parent_id), CHECK (child_id <> parent_id));",
+        "  PRIMARY KEY (child_id, parent_id));")
+    with pytest.raises(SchemaValidationError, match="lineage_edges"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_tampered_database_fails_closed_without_repair(tmp_path):
+    """A weakened-constraint database keeps its data and is not silently
+    fixed: validation raises and the schema is left exactly as found."""
+    c = _db_with_modified_schema(
+        tmp_path, "tampered.db",
+        "  UNIQUE (task_id, action_id, claim),\n", "")
+    c.execute("INSERT INTO runs VALUES('t1','S','shield','replay','{}','"
+              + "0" * 64 + "','2026-12-29T10:00:00.000000Z')")
+    with pytest.raises(SchemaValidationError):
+        db.apply_schema(c)
+    assert c.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+    ddl = c.execute(
+        "SELECT sql FROM sqlite_master WHERE name='decisions'").fetchone()["sql"]
+    assert "UNIQUE" not in ddl
+    c.close()

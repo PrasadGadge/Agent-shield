@@ -32,9 +32,11 @@ before versioning" and is accepted only if the structure fully validates.
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Iterator
 
@@ -220,6 +222,31 @@ def _ensure_append_only_triggers(conn: sqlite3.Connection) -> None:
             conn.execute(stmt)
 
 
+def _norm_sql(sql: str) -> str:
+    """Whitespace-insensitive, case-insensitive SQL normalisation. The
+    trailing statement semicolon is not part of sqlite_master.sql."""
+    return re.sub(r"\s+", " ", sql).strip().lower().rstrip(";").strip()
+
+
+@lru_cache(maxsize=1)
+def _canonical_ddl() -> dict[str, str]:
+    """object name -> normalised CREATE statement, parsed from
+    specs/schema.sql. This is trusted application-side reference text; the
+    database's own sql column is only ever compared against it, never
+    executed."""
+    text = SCHEMA_PATH.read_text(encoding="utf-8")
+    out: dict[str, str] = {}
+    for m in re.finditer(r"CREATE\s+TABLE\s+(\w+)\s*\(.*?\)\s*;", text, re.S):
+        out[m.group(1)] = _norm_sql(m.group(0))
+    for m in re.finditer(r"CREATE\s+TRIGGER\s+(\w+)\s+.*?\bEND\s*;", text, re.S):
+        out[m.group(1)] = _norm_sql(m.group(0))
+    return out
+
+
+_APP_TRIGGER_SQL = {name: _norm_sql(stmt) for name, stmt in
+                    zip(APPEND_ONLY_TRIGGER_NAMES, APPEND_ONLY_TRIGGER_STATEMENTS)}
+
+
 def _user_objects(conn: sqlite3.Connection) -> set[str]:
     return {row["name"] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
@@ -229,11 +256,21 @@ def validate_schema(conn: sqlite3.Connection) -> None:
     """Fail closed unless the database is fully and exactly initialised.
 
     Checks: exact table set, every expected column (name, declared type,
-    NOT NULL, PRIMARY KEY), exact trigger set (schema-owned plus the
-    app-owned append-only protections), expected foreign keys, and
-    PRAGMA user_version not ahead of SCHEMA_VERSION. Raises
-    SchemaValidationError listing every problem found; never modifies the
-    database."""
+    NOT NULL, PRIMARY KEY), the full normalised CREATE TABLE definition of
+    every table (which proves every CHECK, UNIQUE, PRIMARY KEY, REFERENCES,
+    default and nullability clause from specs/schema.sql is still
+    installed), the full normalised definition of every required trigger
+    (schema-owned and app-owned — a same-named but weakened trigger is
+    rejected), expected foreign keys, PRAGMA user_version not ahead of
+    SCHEMA_VERSION, PRAGMA integrity_check and PRAGMA foreign_key_check.
+    Raises SchemaValidationError listing every problem found; never
+    modifies the database.
+
+    What the pragmas guarantee: integrity_check proves the B-tree/page
+    structure is sound; foreign_key_check finds existing rows that violate
+    foreign keys (enforcement is per-connection, so legacy rows could exist).
+    Neither proves application-level security; the DDL comparisons do the
+    normative work."""
     problems: list[str] = []
 
     tables = {row["name"] for row in conn.execute(
@@ -267,6 +304,18 @@ def validate_schema(conn: sqlite3.Connection) -> None:
             problems.append(
                 f"{table}: unexpected columns {', '.join(extra_cols)}")
 
+    canonical = _canonical_ddl()
+    for table in sorted(expected_tables & tables):
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+            (table,)).fetchone()
+        expected = canonical.get(table)
+        if expected is None:
+            problems.append(f"{table}: no canonical definition found")
+        elif _norm_sql(row["sql"]) != expected:
+            problems.append(
+                f"{table}: definition differs from specs/schema.sql")
+
     triggers = {row["name"] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='trigger'")}
     missing_triggers = sorted(EXPECTED_TRIGGERS - triggers)
@@ -275,6 +324,16 @@ def validate_schema(conn: sqlite3.Connection) -> None:
         problems.append(f"missing triggers: {', '.join(missing_triggers)}")
     if extra_triggers:
         problems.append(f"unexpected triggers: {', '.join(extra_triggers)}")
+    for name in sorted(EXPECTED_TRIGGERS & triggers):
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            (name,)).fetchone()
+        expected = canonical.get(name) or _APP_TRIGGER_SQL.get(name)
+        if expected is None:
+            problems.append(f"trigger {name}: no canonical definition found")
+        elif _norm_sql(row["sql"]) != expected:
+            problems.append(
+                f"trigger {name}: definition differs from required SQL")
 
     for table, expected in EXPECTED_FKS.items():
         if table not in tables:
@@ -290,6 +349,21 @@ def validate_schema(conn: sqlite3.Connection) -> None:
         problems.append(
             f"unsupported schema version {version} "
             f"(supported <= {SCHEMA_VERSION})")
+
+    try:
+        integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+        if integrity != ["ok"]:
+            problems.append(
+                "PRAGMA integrity_check failed: " + "; ".join(integrity[:5]))
+    except sqlite3.Error as exc:
+        problems.append(f"PRAGMA integrity_check error: {exc}")
+    try:
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            problems.append(
+                f"PRAGMA foreign_key_check: {len(violations)} violation(s)")
+    except sqlite3.Error as exc:
+        problems.append(f"PRAGMA foreign_key_check error: {exc}")
 
     if problems:
         raise SchemaValidationError("; ".join(problems))
