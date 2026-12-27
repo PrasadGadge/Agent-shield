@@ -223,9 +223,43 @@ def _ensure_append_only_triggers(conn: sqlite3.Connection) -> None:
 
 
 def _norm_sql(sql: str) -> str:
-    """Whitespace-insensitive, case-insensitive SQL normalisation. The
-    trailing statement semicolon is not part of sqlite_master.sql."""
-    return re.sub(r"\s+", " ", sql).strip().lower().rstrip(";").strip()
+    """Deterministic SQL normalisation for DDL comparison.
+
+    Outside quoted regions: whitespace runs collapse to one space and all
+    characters are lowercased (keywords and unquoted identifiers).
+    Inside '...', "...", `...` and [...] quoted regions the text is copied
+    verbatim — SQLite string literals are case-sensitive, so literal
+    contents must never be normalised. Quote escapes ('', "", ``) and
+    bracket quoting are handled. Only a trailing statement semicolon is
+    removed; sqlite_master.sql never stores it."""
+    out: list[str] = []
+    i, n = 0, len(sql)
+    pairs = {"'": "'", '"': '"', "`": "`", "[": "]"}
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            out.append(" ")
+            i += 1
+            while i < n and sql[i].isspace():
+                i += 1
+            continue
+        if ch in pairs:
+            close = pairs[ch]
+            start = i
+            i += 1
+            while i < n:
+                if sql[i] == close:
+                    if ch != "[" and i + 1 < n and sql[i + 1] == close:
+                        i += 2                      # escaped quote: '' or ""
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(sql[start:i])
+            continue
+        out.append(ch.lower())
+        i += 1
+    return "".join(out).strip().rstrip(";").strip()
 
 
 @lru_cache(maxsize=1)

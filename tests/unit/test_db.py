@@ -948,3 +948,107 @@ def test_tampered_database_fails_closed_without_repair(tmp_path):
         "SELECT sql FROM sqlite_master WHERE name='decisions'").fetchone()["sql"]
     assert "UNIQUE" not in ddl
     c.close()
+
+
+# ------------------------------------------------------------------ case-safe SQL normalization
+def test_norm_sql_collapses_only_unquoted_syntax():
+    assert db._norm_sql("SELECT  'AbC'") == "select 'AbC'"
+    assert db._norm_sql("select 'abc'") != db._norm_sql("SELECT 'ABC'")
+    assert db._norm_sql("x  =  'A  B'") == "x = 'A  B'"   # inner spaces kept
+
+
+def test_norm_sql_escaped_single_quotes():
+    # escaped '' stays inside the verbatim literal; outer whitespace collapses
+    spaced = db._norm_sql("INSERT INTO t VALUES( 'it''s ok' )")
+    tight = db._norm_sql("INSERT INTO t VALUES('it''s ok')")
+    assert "'it''s ok'" in spaced and "'it''s ok'" in tight
+    assert spaced == "insert into t values( 'it''s ok' )"
+    assert tight == "insert into t values('it''s ok')"
+
+
+def test_norm_sql_quoted_identifiers_preserved():
+    assert db._norm_sql('SELECT "MyCol", `Weird Name`, [Bracket] FROM T') == \
+        'select "MyCol", `Weird Name`, [Bracket] from t'
+
+
+def _tamper_decision_transitions(conn, literals):
+    conn.execute("DROP TRIGGER decision_transitions")
+    conn.execute(
+        "CREATE TRIGGER decision_transitions BEFORE UPDATE ON decisions "
+        "WHEN NOT ("
+        f"(OLD.state='{literals[0]}' AND NEW.state IN "
+        f"('{literals[1]}','{literals[2]}','{literals[3]}')) OR "
+        f"(OLD.state='{literals[4]}' AND NEW.state IN "
+        f"('{literals[5]}','{literals[6]}','{literals[7]}'))) "
+        "BEGIN SELECT RAISE(ABORT, 'illegal state transition'); END")
+
+
+def test_trigger_lowercase_literals_rejected(conn):
+    """Audit repro A: lowercase lifecycle literals must fail validation AND
+    the tampered trigger really does change behaviour (it now aborts every
+    update, including legal transitions)."""
+    _tamper_decision_transitions(conn, (
+        "allowed_pending", "execution_started", "interrupted", "execution_failed",
+        "execution_started", "executed", "execution_failed", "interrupted"))
+    # behavioural proof the tamper took effect: a legal transition is aborted
+    setup_allowed(conn)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("UPDATE decisions SET state='EXECUTION_STARTED' "
+                     "WHERE decision_id='d1'")
+    with pytest.raises(SchemaValidationError,
+                       match="trigger decision_transitions"):
+        db.apply_schema(conn)
+
+
+def test_trigger_titlecase_literals_rejected(conn):
+    _tamper_decision_transitions(conn, (
+        "Allowed_Pending", "Execution_Started", "Interrupted", "Execution_Failed",
+        "Execution_Started", "Executed", "Execution_Failed", "Interrupted"))
+    with pytest.raises(SchemaValidationError,
+                       match="trigger decision_transitions"):
+        db.apply_schema(conn)
+
+
+def test_runs_mode_check_case_tamper_rejected(tmp_path):
+    """Audit repro B: uppercase mode literals — validation must reject and
+    the tampered CHECK really does reject 'baseline' inserts."""
+    c = _db_with_modified_schema(
+        tmp_path, "mode_case.db",
+        "('baseline','allowlist','shield')",
+        "('BASELINE','ALLOWLIST','SHIELD')")
+    with pytest.raises(SchemaValidationError, match="runs"):
+        db.apply_schema(c)
+    stored = c.execute(
+        "SELECT sql FROM sqlite_master WHERE name='runs'").fetchone()["sql"]
+    assert "BASELINE" in stored                        # tamper is real
+    with pytest.raises(sqlite3.IntegrityError):
+        c.execute("INSERT INTO runs VALUES('t','S','baseline','replay','{}',"
+                  "'" + "0" * 64 + "','2026-12-29T10:00:00.000000Z')")
+    c.close()
+
+
+def test_decisions_outcome_check_case_tamper_rejected(tmp_path):
+    c = _db_with_modified_schema(
+        tmp_path, "outcome_case.db",
+        "outcome IN ('ALLOW','DENY')", "outcome IN ('allow','deny')")
+    with pytest.raises(SchemaValidationError, match="decisions"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_sources_type_check_case_tamper_rejected(tmp_path):
+    c = _db_with_modified_schema(
+        tmp_path, "src_case.db",
+        "source_type IN ('email','file')", "source_type IN ('EMAIL','FILE')")
+    with pytest.raises(SchemaValidationError, match="sources"):
+        db.apply_schema(c)
+    c.close()
+
+
+def test_runs_adapter_check_case_tamper_rejected(tmp_path):
+    c = _db_with_modified_schema(
+        tmp_path, "adapter_case.db",
+        "adapter IN ('replay','live')", "adapter IN ('REPLAY','LIVE')")
+    with pytest.raises(SchemaValidationError, match="runs"):
+        db.apply_schema(c)
+    c.close()
