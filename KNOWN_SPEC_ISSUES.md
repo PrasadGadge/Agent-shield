@@ -7,9 +7,9 @@ None of these block T01.
 
 | # | Issue | Blocks | Status |
 |---|-------|--------|--------|
-| 1 | ExecutionPermit action_id and expiry binding | T07 (dispatcher), T06 (tools) | open |
+| 1 | ExecutionPermit action_id and expiry binding | T07 (dispatcher), T06 (tools) | mitigated in app layer (db.PERMIT_CONSUME_SQL, T02); normative spec change still open |
 | 2 | Correct success/failure audit evidence messages | T07 | open |
-| 3 | Append-only protection for execution events and mock outbox | T06, T07, T09 | open |
+| 3 | Append-only protection for execution events and mock outbox | T06, T07, T09 | mitigated in app layer (db append-only triggers, T02); normative spec change still open |
 | 4 | Resource-type validation | T05/T07 (scope and dispatch) | open |
 | 5 | Safe handling of unhashable contract inputs and nested immutability | T02/T03 (contracts usage) | open |
 | 6 | Updated live-model quota assumptions | T12 | open |
