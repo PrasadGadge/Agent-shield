@@ -1,4 +1,5 @@
-# AgentShield specification, V2
+# Agent-shield — AgentShield specification, V2
+
 Specification only. No gateway, tools, database layer or UI is implemented.
 
     python3.12 -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activate
